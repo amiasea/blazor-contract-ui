@@ -1,10 +1,18 @@
-name: Build Contract Core
+name: Build Blazor Contract UI
 
 on:
   workflow_call:
     inputs:
       package-version:
         description: NuGet package version to build
+        required: true
+        type: string
+      restore-role-arn:
+        description: AWS IAM role ARN for CodeArtifact restore
+        required: true
+        type: string
+      codeartifact-nuget-url:
+        description: CodeArtifact NuGet endpoint
         required: true
         type: string
 
@@ -28,40 +36,67 @@ jobs:
           dotnet-version: 11.0.x
           dotnet-quality: preview
 
-      - name: Configure AWS credentials through OIDC
-        uses: aws-actions/configure-aws-credentials@v6.3.0
-        with:
-          role-to-assume: ${{ vars.ARTIFACT_RESTORE_ROLE_ARN }}
-          aws-region: us-east-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
-
-      - name: Locate solution
-        id: solution
+      - name: Validate CodeArtifact endpoint
+        id: repository
+        env:
+          NUGET_URL: ${{ inputs.codeartifact-nuget-url }}
         shell: bash
         run: |
           set -euo pipefail
 
-          SOLUTION="$(find . -maxdepth 1 -type f -name '*.slnx' -print -quit)"
-
-          if [[ -z "$SOLUTION" ]]; then
-            echo "::error::No root-level .slnx solution found."
+          if [[ ! "$NUGET_URL" =~ ^https://[^/]+/nuget/([a-z0-9][a-z0-9-]*)/v3/index\.json$ ]]; then
+            echo "::error::Invalid CodeArtifact NuGet endpoint."
             exit 1
           fi
 
-          echo "path=$SOLUTION" >> "$GITHUB_OUTPUT"
+          echo "name=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials through OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ inputs.restore-role-arn }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: Configure CodeArtifact NuGet source
+        env:
+          REPOSITORY: ${{ steps.repository.outputs.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws codeartifact login \
+            --tool dotnet \
+            --domain "${{ vars.AWS_CODEARTIFACT_DOMAIN }}" \
+            --domain-owner "${{ vars.AWS_ACCOUNT_ID }}" \
+            --repository "$REPOSITORY" \
+            --region "${{ vars.AWS_REGION }}"
 
       - name: Restore
-        run: dotnet restore "${{ steps.solution.outputs.path }}"
+        run: dotnet restore src/Amiasea.Blazor.Contract.Ui/Amiasea.Blazor.Contract.Ui.csproj
 
-      - name: Test
-        run: dotnet test "${{ steps.solution.outputs.path }}" --configuration Release --no-restore
+      - name: Build
+        run: |
+          dotnet build src/Amiasea.Blazor.Contract.Ui/Amiasea.Blazor.Contract.Ui.csproj \
+            --configuration Release \
+            --no-restore
 
-      - name: Pack Contract.Core
+      - name: Run tests (if present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test_projects=(tests/**/*.csproj)
+          for proj in "${test_projects[@]}"; do
+            dotnet test "$proj" --configuration Release
+          done
+
+      - name: Pack Amiasea.Blazor.Contract.Ui
         run: |
           set -euo pipefail
 
           dotnet pack \
-            src/Amiasea.Enterprise.Contract.Core/Amiasea.Enterprise.Contract.Core.csproj \
+            src/Amiasea.Blazor.Contract.Ui/Amiasea.Blazor.Contract.Ui.csproj \
             --configuration Release \
             --no-restore \
             --output artifacts \
